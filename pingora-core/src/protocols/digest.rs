@@ -14,6 +14,7 @@
 
 //! Extra information about the connection
 
+use std::any::Any;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -88,6 +89,14 @@ pub struct SocketDigest {
     pub local_addr: OnceCell<Option<SocketAddr>>,
     /// Original destination address
     pub original_dst: OnceCell<Option<SocketAddr>>,
+    /// A connection-scoped, type-erased context attached at accept time.
+    ///
+    /// This slot rides along with the connection for its entire lifetime (through TLS wrapping
+    /// and every request on the connection), which lets accept-time machinery — e.g. a global
+    /// connection limiter set via [`crate::listeners::ConnectionLifecycle`] — surface per-connection
+    /// state to the L7 request handlers via [`Self::conn_context`]. It is set at most once; see
+    /// [`Self::set_conn_context`].
+    conn_context: OnceCell<Arc<dyn Any + Send + Sync>>,
 }
 
 impl SocketDigest {
@@ -98,6 +107,7 @@ impl SocketDigest {
             peer_addr: OnceCell::new(),
             local_addr: OnceCell::new(),
             original_dst: OnceCell::new(),
+            conn_context: OnceCell::new(),
         }
     }
 
@@ -108,7 +118,26 @@ impl SocketDigest {
             peer_addr: OnceCell::new(),
             local_addr: OnceCell::new(),
             original_dst: OnceCell::new(),
+            conn_context: OnceCell::new(),
         }
+    }
+
+    /// Attach a connection-scoped context to this socket.
+    ///
+    /// This is a set-once operation: the first call wins and later calls are ignored (returning
+    /// the value that was rejected). `SocketDigest` is shared as an `Arc`, so this takes `&self`.
+    pub fn set_conn_context(
+        &self,
+        ctx: Arc<dyn Any + Send + Sync>,
+    ) -> Result<(), Arc<dyn Any + Send + Sync>> {
+        self.conn_context.set(ctx)
+    }
+
+    /// Return the connection-scoped context previously set via [`Self::set_conn_context`], if any.
+    ///
+    /// Downcast the returned value with [`Arc::downcast`] to recover the concrete type.
+    pub fn conn_context(&self) -> Option<&Arc<dyn Any + Send + Sync>> {
+        self.conn_context.get()
     }
 
     /// Return the kernel socket cookie for this connection.
