@@ -23,8 +23,11 @@ use crate::listeners::tls::TlsSettings;
 #[cfg(feature = "connection_filter")]
 use crate::listeners::AcceptAllFilter;
 use crate::listeners::{
-    ConnectionFilter, ListenerConfig, Listeners, ServerAddress, TcpSocketOptions, TransportStack,
+    ConnectionFilter, ConnectionLifecycle, ListenerConfig, Listeners, ServerAddress,
+    TcpSocketOptions, TransportStack,
 };
+#[cfg(feature = "connection_lifecycle")]
+use crate::listeners::ConnMeta;
 use crate::protocols::Stream;
 #[cfg(unix)]
 use crate::server::ListenFds;
@@ -53,6 +56,8 @@ pub struct Service<A> {
     runtime_opts_override: Option<RuntimeOptsOverride>,
     #[cfg(feature = "connection_filter")]
     connection_filter: Arc<dyn ConnectionFilter>,
+    #[cfg(feature = "connection_lifecycle")]
+    connection_lifecycle: Option<Arc<dyn ConnectionLifecycle>>,
 }
 
 impl<A> Service<A> {
@@ -66,6 +71,8 @@ impl<A> Service<A> {
             runtime_opts_override: None,
             #[cfg(feature = "connection_filter")]
             connection_filter: Arc::new(AcceptAllFilter),
+            #[cfg(feature = "connection_lifecycle")]
+            connection_lifecycle: None,
         }
     }
 
@@ -80,6 +87,8 @@ impl<A> Service<A> {
             runtime_opts_override: None,
             #[cfg(feature = "connection_filter")]
             connection_filter: Arc::new(AcceptAllFilter),
+            #[cfg(feature = "connection_lifecycle")]
+            connection_lifecycle: None,
         }
     }
 
@@ -123,6 +132,30 @@ impl<A> Service<A> {
 
     #[cfg(not(feature = "connection_filter"))]
     pub fn set_connection_filter(&mut self, _filter: Arc<dyn ConnectionFilter>) {}
+
+    /// Set a connection lifecycle hook for this service.
+    ///
+    /// The hook's [`on_connection_established`](crate::listeners::ConnectionLifecycle::on_connection_established)
+    /// runs for every accepted connection on this service (before the TLS handshake, before any
+    /// protocol negotiation) and its
+    /// [`on_connection_terminated`](crate::listeners::ConnectionLifecycle::on_connection_terminated)
+    /// runs when the connection task ends. Any context the hook returns is attached to the
+    /// connection and is readable from L7 request handlers via the connection's socket digest.
+    ///
+    /// Register the *same* [`Arc`] on every service (e.g. an [`crate::listeners::MaxConnections`])
+    /// to enforce a process-wide, global policy such as a total concurrent-connection limit.
+    ///
+    /// # Feature Flag
+    ///
+    /// This method requires the `connection_lifecycle` feature to be enabled. When the feature is
+    /// disabled, this method is a no-op.
+    #[cfg(feature = "connection_lifecycle")]
+    pub fn set_connection_lifecycle(&mut self, lifecycle: Arc<dyn ConnectionLifecycle>) {
+        self.connection_lifecycle = Some(lifecycle);
+    }
+
+    #[cfg(not(feature = "connection_lifecycle"))]
+    pub fn set_connection_lifecycle(&mut self, _lifecycle: Arc<dyn ConnectionLifecycle>) {}
 
     /// Get the [`Listeners`], mostly to add more endpoints.
     pub fn endpoints(&mut self) -> &mut Listeners {
@@ -199,10 +232,12 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
         }
     }
 
+    #[cfg_attr(not(feature = "connection_lifecycle"), allow(unused_variables))]
     async fn run_endpoint(
         app_logic: Arc<A>,
         mut stack: TransportStack,
         mut shutdown: ShutdownWatch,
+        connection_lifecycle: Option<Arc<dyn ConnectionLifecycle>>,
     ) {
         // the accept loop, until the system is shutting down
         loop {
@@ -229,12 +264,38 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                 Ok(io) => {
                     let app = app_logic.clone();
                     let shutdown = shutdown.clone();
+                    #[cfg(feature = "connection_lifecycle")]
+                    let connection_lifecycle = connection_lifecycle.clone();
                     current_handle().spawn(async move {
                         let peer_addr = io.peer_addr();
+
+                        // Bracket the connection with the lifecycle hooks. `on_connection_established`
+                        // runs before the handshake so accept-time policy (e.g. a global connection
+                        // limit) sees every connection; the returned context is attached to the
+                        // stream after a successful handshake so L7 handlers can read it, and is
+                        // handed back to `on_connection_terminated` when this task ends.
+                        #[cfg(feature = "connection_lifecycle")]
+                        let (conn_meta, conn_ctx) = match connection_lifecycle.as_ref() {
+                            Some(lifecycle) => {
+                                let meta = ConnMeta::new(peer_addr.clone());
+                                let ctx = lifecycle.on_connection_established(&meta).await;
+                                (Some(meta), ctx)
+                            }
+                            None => (None, None),
+                        };
+
                         match timeout(Duration::from_secs(60), io.handshake()).await {
                             Ok(handshake) => {
                                 match handshake {
-                                    Ok(io) => Self::handle_event(io, app, shutdown).await,
+                                    Ok(io) => {
+                                        #[cfg(feature = "connection_lifecycle")]
+                                        if let Some(ctx) = conn_ctx.clone() {
+                                            if let Some(sd) = io.get_socket_digest() {
+                                                let _ = sd.set_conn_context(ctx);
+                                            }
+                                        }
+                                        Self::handle_event(io, app, shutdown).await
+                                    }
                                     Err(e) => {
                                         // TODO: Maybe IOApp trait needs a fn to handle/filter out this error
                                         if let Some(addr) = peer_addr {
@@ -248,6 +309,15 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                             Err(_) => {
                                 error!("Downstream handshake timeout");
                             }
+                        }
+
+                        #[cfg(feature = "connection_lifecycle")]
+                        if let (Some(lifecycle), Some(meta)) =
+                            (connection_lifecycle.as_ref(), conn_meta.as_ref())
+                        {
+                            lifecycle
+                                .on_connection_terminated(meta, conn_ctx.as_ref())
+                                .await;
                         }
                     });
                 }
@@ -300,14 +370,21 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
 
         let mut handlers = Vec::new();
 
+        #[cfg(feature = "connection_lifecycle")]
+        let connection_lifecycle = self.connection_lifecycle.clone();
+        #[cfg(not(feature = "connection_lifecycle"))]
+        let connection_lifecycle: Option<Arc<dyn ConnectionLifecycle>> = None;
+
         endpoints.into_iter().for_each(|endpoint| {
             for _ in 0..listeners_per_fd {
                 let shutdown = shutdown.clone();
                 let my_app_logic = app_logic.clone();
                 let endpoint = endpoint.clone();
+                let connection_lifecycle = connection_lifecycle.clone();
 
                 let jh = runtime.spawn(async move {
-                    Self::run_endpoint(my_app_logic, endpoint, shutdown).await;
+                    Self::run_endpoint(my_app_logic, endpoint, shutdown, connection_lifecycle)
+                        .await;
                 });
 
                 handlers.push(jh);

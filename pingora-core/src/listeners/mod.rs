@@ -68,6 +68,20 @@ impl ConnectionFilter for AcceptAllFilter {
         true
     }
 }
+
+#[cfg(feature = "connection_lifecycle")]
+pub mod connection_lifecycle;
+
+#[cfg(feature = "connection_lifecycle")]
+pub use connection_lifecycle::{
+    connection_admission, Admission, ConnAdmission, ConnContext, ConnMeta, ConnectionLifecycle,
+    MaxConnections, NoopConnectionLifecycle,
+};
+
+// A minimal stand-in so the `set_connection_lifecycle` API compiles when the feature is disabled.
+#[cfg(not(feature = "connection_lifecycle"))]
+pub trait ConnectionLifecycle: std::fmt::Debug + Send + Sync {}
+
 #[cfg(feature = "any_tls")]
 pub mod tls;
 
